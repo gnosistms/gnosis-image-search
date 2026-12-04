@@ -59,7 +59,7 @@ module.exports = {
     asar: true,
     osxSign: {
       identity: signingIdentity || '-',
-      hardenedRuntime: Boolean(signingIdentity),
+      optionsForFile: () => ({ hardenedRuntime: Boolean(signingIdentity) }),
       ignore: filePath => !isSignableCode(filePath),
       ...(signingIdentity ? {
         entitlements: 'assets/entitlements.mac.plist',

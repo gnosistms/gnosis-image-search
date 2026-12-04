@@ -91,6 +91,12 @@ scans, accession-register media, and inherited unillustrated document pages.
 For multi-view picture records, designated primary/front views are preferred
 over reverse scans while retaining the matched asset as provenance.
 
+If Yale LUX is unavailable and Wikimedia Commons cannot supply results, the
+app looks up artwork identifiers in Wikidata and verifies reuse rights in
+Yale's public IIIF manifests. Coverage depends on the records in Wikidata.
+[Data Source: Yale Center for British Art](https://britishart.yale.edu/collections-data-sharing)
+([Open Data Terms of Use](https://britishart.yale.edu/open-data-and-data-services-terms-use)).
+
 Release builds are written under `out/full/` and `out/update/`. Windows uses a
 single NSIS installer for both new installations and application updates.
 

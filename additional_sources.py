@@ -21,6 +21,7 @@ import unicodedata
 import urllib.parse
 import urllib.request
 import zipfile
+from itertools import islice
 from pathlib import Path
 
 try:
@@ -70,6 +71,17 @@ YALE_MUSEUM_NAMES = (
     "Yale University Art Gallery",
     "Yale Center for British Art",
 )
+YALE_MANIFEST_URL = "https://manifests.collections.yale.edu/{museum}/obj/{object_id}"
+YALE_IMAGE_BASE = "https://images.collections.yale.edu/"
+YALE_WIKIDATA_MUSEUMS = {"P8583": "yuag", "P9789": "ycba"}
+YALE_OBJECT_URLS = {
+    "yuag": "https://artgallery.yale.edu/collections/objects/{}",
+    "ycba": "https://collections.britishart.yale.edu/catalog/tms:{}",
+}
+YALE_DATA_HEADERS = {
+    "User-Agent": "Gnosis Image Search (https://github.com/gnosistms/gnosis-image-search, sirhans@gmail.com)",
+}
+WIKIDATA_API_URL = "https://www.wikidata.org/w/api.php"
 _COMMONS_INSTITUTIONS = {
     "aic": ("Institution:Art Institute of Chicago",),
     "yale": tuple("Institution:" + name for name in YALE_MUSEUM_NAMES),
@@ -947,7 +959,7 @@ def _search_commons_collection(collection: str, query: str, need: int) -> list[d
 
 
 def search_with_commons_fallback(collection, primary, query, need, cue=None):
-    """Keep native empty results authoritative. Use a scoped mirror on request failure."""
+    """Search public alternatives when the native catalogue is unavailable."""
     import sources
     if need <= 0:
         return []
@@ -957,14 +969,21 @@ def search_with_commons_fallback(collection, primary, query, need, cue=None):
         try:
             items = _search_commons_collection(collection, query, need)
         except sources.CollectionRequestError as mirror_error:
-            raise RuntimeError(
-                f"{primary_error}. Wikimedia Commons fallback failed ({mirror_error})"
-            ) from mirror_error
-        if not items:
-            raise RuntimeError(
-                f"{primary_error}. No matching public-domain image found on Wikimedia Commons."
-            ) from primary_error
-        return items
+            detail = f"Wikimedia Commons fallback failed ({mirror_error})."
+        else:
+            if items:
+                return items
+            detail = "No matching public-domain image found on Wikimedia Commons."
+        if collection == "yale":
+            try:
+                items = _search_yale_iiif(query, need)
+            except sources.CollectionRequestError as manifest_error:
+                detail += f" Yale IIIF fallback failed ({manifest_error})."
+            else:
+                if items:
+                    return items
+                detail += " No matching public-domain Yale image found through Wikidata."
+        raise RuntimeError(f"{primary_error}. {detail}") from primary_error
 
 
 def _is_getty_cc0(value: str) -> bool:
@@ -1970,6 +1989,139 @@ def yale(query: str, need: int, cue=None) -> list[dict]:
         if len(out) >= need * 2:
             break
     return out
+
+
+def _parse_yale_manifest(
+    manifest: dict, museum: str, object_id: str, index_text: list[str],
+) -> dict | None:
+    """Read the primary image and its reuse rights from Yale's IIIF manifest."""
+    try:
+        canvas = manifest["items"][0]
+        image = canvas["items"][0]["items"][0]["body"]
+        if image.get("type") != "Image":
+            return None
+    except (AttributeError, IndexError, KeyError, TypeError):
+        return None
+
+    metadata = {
+        _clean_description(entry.get("label")).casefold(): _clean_description(entry.get("value"))
+        for entry in manifest.get("metadata") or []
+        if isinstance(entry, dict)
+    }
+    image_rights = image.get("rights") or canvas.get("rights")
+    # Manifest-level rights can describe the JSON itself. Yale records the
+    # work's rights separately in the Copyright Statement field.
+    if not image_rights and metadata.get("copyright statement", "").casefold() != "public domain":
+        return None
+    rights = _clean_url(image_rights or manifest.get("rights"))
+    license_name = {
+        "https://creativecommons.org/publicdomain/zero/1.0": "CC0",
+        "https://creativecommons.org/publicdomain/mark/1.0": "Public domain",
+    }.get(rights.rstrip("/"))
+    image_url = _clean_url(image.get("id"))
+    if not license_name or not image_url.startswith(YALE_IMAGE_BASE):
+        return None
+
+    # Yale publishes an Image API 2 service inside its Presentation API 3 manifests.
+    service = image.get("service") or {}
+    if isinstance(service, list):
+        service = service[0]
+    thumb_url = image_url
+    if isinstance(service, dict):
+        image_base = _clean_url(service.get("id") or service.get("@id"))
+        if image_base.startswith(YALE_IMAGE_BASE):
+            thumb_url = f"{image_base.rstrip('/')}/full/!1024,1024/0/default.jpg"
+    return {
+        "source": "yale", "source_id": f"{museum}:{object_id}",
+        "title": metadata.get("title") or _clean_description(manifest.get("label")) or "Untitled",
+        "artist": metadata.get("creator") or metadata.get("artist", ""),
+        "date": metadata.get("date", ""),
+        "medium": metadata.get("medium", ""),
+        "description": _clean_description(manifest.get("summary") or metadata.get("description")),
+        "search_text": {"Yale catalogue": metadata, "Wikidata": index_text},
+        "license": license_name,
+        "attribution": _clean_description((manifest.get("requiredStatement") or {}).get("value")),
+        "page_url": YALE_OBJECT_URLS[museum].format(object_id),
+        "image_url": image_url, "thumb_url": thumb_url,
+        "width": _as_int(image.get("width") or canvas.get("width")),
+        "height": _as_int(image.get("height") or canvas.get("height")),
+        "coverage_note": "Yale IIIF images found through Wikidata (partial collection)",
+    }
+
+
+def _search_yale_iiif(query: str, need: int) -> list[dict]:
+    """Find Yale object IDs in Wikidata and verify images with the owning museum."""
+    import sources
+    words = re.findall(r"[^\W_]+", query)
+    if not words:
+        return []
+
+    def wikidata(params):
+        url = WIKIDATA_API_URL + "?" + urllib.parse.urlencode({**params, "format": "json"})
+        return sources._get_json(url, "yale_wikidata", headers=YALE_DATA_HEADERS,
+                                 required=True, timeout=10, attempts=1)
+
+    properties = "|".join(YALE_WIKIDATA_MUSEUMS)
+    search = wikidata({
+        "action": "query", "list": "search", "srnamespace": 0, "srprop": "",
+        "srlimit": min(50, max(12, need * 3)),
+        "srsearch": " ".join([*words, f"haswbstatement:{properties}"]),
+    })
+    ids = [
+        hit["title"] for hit in (search.get("query") or {}).get("search", [])
+        if re.fullmatch(r"Q[1-9][0-9]*", hit.get("title", ""))
+    ]
+    if not ids:
+        return []
+    entities = wikidata({
+        "action": "wbgetentities", "ids": "|".join(ids), "languages": "en",
+        "props": "claims|labels|descriptions|aliases",
+    }).get("entities") or {}
+    objects = {}
+    for entity_id in ids:
+        entity = entities.get(entity_id) or {}
+        claims = entity.get("claims") or {}
+        index_text = [
+            ((entity.get(field) or {}).get("en") or {}).get("value", "")
+            for field in ("labels", "descriptions")
+        ]
+        aliases = (entity.get("aliases") or {}).get("en", [])
+        index_text.extend(alias.get("value", "") for alias in aliases)
+        for property_id, museum in YALE_WIKIDATA_MUSEUMS.items():
+            for claim in claims.get(property_id, []):
+                value = ((claim.get("mainsnak") or {}).get("datavalue") or {}).get("value")
+                if (claim.get("rank") != "deprecated" and isinstance(value, str)
+                        and re.fullmatch(r"[1-9][0-9]*", value)):
+                    objects.setdefault((museum, value), index_text)
+
+    def fetch(entry):
+        (museum, object_id), index_text = entry
+        url = YALE_MANIFEST_URL.format(museum=museum, object_id=object_id)
+        try:
+            manifest = sources._get_json(url, "yale_iiif", headers=YALE_DATA_HEADERS,
+                                         required=True, timeout=8, attempts=1)
+        except sources.CollectionRequestError as exc:
+            return None, exc if exc.status != 404 else None
+        return _parse_yale_manifest(manifest, museum, object_id, index_text), None
+
+    results = []
+    failure = None
+    remaining = iter(objects.items())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        while group := list(islice(remaining, min(4, need - len(results)))):
+            access_error = None
+            for item, error in map_work(pool, fetch, group):
+                if item:
+                    results.append(item)
+                if error and error.status in (202, 401, 403, 429):
+                    access_error = error
+                failure = failure or error
+            if access_error:
+                failure = access_error
+                break
+    if not results and failure:
+        raise failure
+    return results
 
 
 def parse_mia_response(data: dict, need: int) -> list[dict]:

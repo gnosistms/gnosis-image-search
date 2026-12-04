@@ -7,6 +7,7 @@ from contextlib import closing
 import os
 import sqlite3
 import threading
+import urllib.parse
 import urllib.request
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
@@ -44,6 +45,9 @@ MAX_IMAGE_BYTES = 12 * 1024 * 1024
 TEXT_MAX_LENGTH = 64 if MODEL_KIND == "siglip" else None
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
       "AppleWebKit/537.36 Chrome/126.0 Safari/537.36")
+WIKIMEDIA_IMAGE_USER_AGENT = (
+    "Gnosis Image Search (https://github.com/gnosistms/gnosis-image-search, sirhans@gmail.com)"
+)
 
 _MODEL = None
 _PROCESSOR = None
@@ -275,7 +279,9 @@ def _download_image_once(url: str) -> Image.Image | None:
     if not url or url.endswith(".test") or ".test/" in url:
         return None
     try:
-        request = urllib.request.Request(url, headers={"User-Agent": UA})
+        host = urllib.parse.urlsplit(url).hostname
+        agent = WIKIMEDIA_IMAGE_USER_AGENT if host in ("commons.wikimedia.org", "upload.wikimedia.org") else UA
+        request = urllib.request.Request(url, headers={"User-Agent": agent})
         count("image_downloads")
         with urllib.request.urlopen(request, timeout=network_timeout(8)) as response:
             data = response.read(MAX_IMAGE_BYTES + 1)

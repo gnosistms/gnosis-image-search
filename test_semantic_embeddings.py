@@ -1,8 +1,10 @@
 import contextlib
+import io
 import unittest
 from unittest.mock import patch
 
 import numpy as np
+from PIL import Image
 
 import semantic_embeddings
 
@@ -46,6 +48,21 @@ class FakeTensor:
 class FakeModel:
     def get_text_features(self, **_inputs):
         return FakeTensor([[3.0, 4.0]])
+
+
+class ImageDownloadTests(unittest.TestCase):
+    def test_wikimedia_download_identifies_the_app(self):
+        for host in ("commons.wikimedia.org", "upload.wikimedia.org"):
+            with self.subTest(host=host):
+                data = io.BytesIO()
+                with Image.new("RGB", (1, 1)) as image:
+                    image.save(data, "PNG")
+                data.seek(0)
+                with patch.object(semantic_embeddings.urllib.request, "urlopen", return_value=data) as fetch:
+                    with semantic_embeddings._download_image_once(f"https://{host}/work.png") as image:
+                        self.assertEqual(image.size, (1, 1))
+                request = fetch.call_args.args[0]
+                self.assertIn("Gnosis Image Search", request.get_header("User-agent"))
 
 
 class TextVectorTests(unittest.TestCase):

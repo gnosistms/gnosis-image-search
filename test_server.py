@@ -879,6 +879,23 @@ class BatchTests(unittest.TestCase):
                 snapshot = session.merge_batch(batch, score_results=False)
                 self.assertIn("Wikimedia Commons", snapshot["source_policy"][source]["coverage_note"])
 
+    def test_chicago_api_request_identifies_gnosis(self):
+        artwork = {"id": 42, "title": "Portrait", "image_id": "portrait",
+                   "is_public_domain": True, "_score": 12.0}
+
+        def urlopen(request, timeout):
+            if not (request.get_header("Aic-user-agent") or "").startswith("Gnosis Image Search ("):
+                raise urllib.error.HTTPError(request.full_url, 403, "Forbidden", {}, None)
+            return io.BytesIO(json.dumps({"data": [artwork]}).encode())
+
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(sources, "CACHE", folder), \
+             patch.object(sources.urllib.request, "urlopen", side_effect=urlopen), \
+             patch.object(sources, "_aic_commons_images", return_value={"42": "https://images.test/work.jpg"}), \
+             patch.object(sources, "_hf_aic_images_for", return_value={}):
+            hits = sources.aic("portrait", 1)
+        self.assertEqual([hit["source_id"] for hit in hits], ["42"])
+
     def test_commons_mirror_follows_continuation_after_a_filtered_page(self):
         page = {"pageid": 17, "title": "File:Portrait.jpg", "index": 52,
                 "templates": [{"title": "Institution:Yale University Art Gallery"}],
@@ -895,6 +912,61 @@ class BatchTests(unittest.TestCase):
         params = urllib.parse.parse_qs(urllib.parse.urlsplit(get.call_args.args[0]).query)
         self.assertEqual(params["gsroffset"], ["50"])
         self.assertEqual(params["continue"], ["gsroffset||"])
+
+    def test_yale_recovers_from_empty_commons_with_public_museum_images(self):
+        def artwork_id(property_id, value):
+            return {"claims": {property_id: [{"mainsnak": {"datavalue": {"value": value}}}]}}
+
+        def get_json(url, source, **kwargs):
+            if source == "yale":
+                raise sources.CollectionRequestError("Collection requires browser verification (HTTP 202)", 202)
+            if source == "commons_collection":
+                return {"batchcomplete": ""}
+            if source == "yale_wikidata":
+                params = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+                if params["action"] == ["query"]:
+                    self.assertEqual(params["srsearch"], ["portrait haswbstatement:P8583|P9789"])
+                    return {"query": {"search": [{"title": f"Q{n}"} for n in range(1, 7)]}}
+                self.assertEqual(params["ids"], ["Q1|Q2|Q3|Q4|Q5|Q6"])
+                return {"entities": {
+                    "Q1": artwork_id("P8583", "404"),
+                    "Q2": artwork_id("P8583", "48"),
+                    "Q3": artwork_id("P9789", "21"),
+                    "Q4": artwork_id("P8583", "21"),
+                    "Q5": artwork_id("P8583", "not-an-object-id"),
+                    "Q6": artwork_id("P8583", "101"),
+                }}
+            self.assertEqual(source, "yale_iiif")
+            museum, _, obj_id = urllib.parse.urlsplit(url).path.strip("/").split("/")
+            self.assertIn(obj_id, ("404", "48", "21", "101"))
+            if obj_id == "404":
+                raise sources.CollectionRequestError("Not found", 404)
+            image_base = f"https://images.collections.yale.edu/iiif/2/{museum}:{obj_id}"
+            body = {"type": "Image", "id": f"{image_base}/full/full/0/default.jpg",
+                    "width": 2000, "height": 1000, "service": [{"@id": image_base}]}
+            if obj_id == "48":
+                body["rights"] = "https://creativecommons.org/licenses/by-nc/4.0/"
+            return {
+                "rights": "https://creativecommons.org/publicdomain/zero/1.0/",
+                "metadata": [
+                    {"label": {"en": ["Title"]}, "value": {"en": ["Portrait"]}},
+                    {"label": {"en": ["Copyright Statement"]},
+                     "value": {"en": ["In Copyright" if obj_id == "101" else "Public domain"]}},
+                ],
+                "items": [{"items": [{"items": [{"body": body}]}]}],
+            }
+
+        with patch.object(sources, "_get_json", side_effect=get_json):
+            batch = server.search_batch("yale", "portrait", 0, 10,
+                                        adapters=sources.ADAPTERS, resolve_dimensions=False)
+        self.assertEqual(batch["error"], "")
+        hits = batch["results"]
+        self.assertEqual([hit["source_id"] for hit in hits], ["ycba:21", "yuag:21"])
+        self.assertEqual([hit["license"] for hit in hits], ["CC0", "CC0"])
+        self.assertTrue(hits[0]["page_url"].endswith("/tms:21"))
+        self.assertTrue(hits[1]["thumb_url"].endswith("/yuag:21/full/!1024,1024/0/default.jpg"))
+        self.assertEqual((hits[1]["width"], hits[1]["height"]), (2000, 1000))
+        self.assertIn("partial collection", batch["coverage_note"])
 
     def test_healthy_empty_museum_search_does_not_use_commons(self):
         for source, payload in (("aic", {"data": []}), ("yale", {"orderedItems": []})):
@@ -924,7 +996,8 @@ class BatchTests(unittest.TestCase):
         for response, reason in (({"batchcomplete": ""}, "No matching public-domain image"),
                                  (sources.CollectionRequestError("HTTP 503"), "HTTP 503")):
             with self.subTest(reason=reason), patch.object(sources, "_get_json", side_effect=[
-                    sources.CollectionRequestError("Museum refused access (HTTP 403)"), response]):
+                    sources.CollectionRequestError("Museum refused access (HTTP 403)"), response,
+                    {"query": {"search": []}}]):
                 batch = server.search_batch("yale", "portrait", 0, 10,
                                             adapters=sources.ADAPTERS, resolve_dimensions=False)
                 session = server.SearchSession("portrait", ["yale"])
@@ -934,6 +1007,7 @@ class BatchTests(unittest.TestCase):
                 self.assertTrue(policy["retryable"])
                 self.assertIn("403", policy["reason"])
                 self.assertIn(reason, policy["reason"])
+                self.assertIn("Wikidata", policy["reason"])
 
     def test_new_collections_are_registered_and_selected(self):
         self.assertEqual(server.SOURCE_LABELS["getty"], "J. Paul Getty Museum")

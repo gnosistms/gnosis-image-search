@@ -55,6 +55,23 @@ test('macOS notarization runs from the postPackage hook, not packager', async ()
   await config.hooks.postPackage(config, { platform: 'win32', arch: 'x64', outputPaths: ['/does/not/exist'] });
 });
 
+test('macOS enables hardened runtime per file for Developer ID signing', () => {
+  const previousIdentity = process.env.APPLE_SIGNING_IDENTITY;
+  try {
+    delete process.env.APPLE_SIGNING_IDENTITY;
+    const local = distributionConfig('', 'arm64').packagerConfig.osxSign;
+    assert.equal(local.identity, '-');
+    assert.equal(local.optionsForFile().hardenedRuntime, false);
+
+    process.env.APPLE_SIGNING_IDENTITY = 'Developer ID Application: Test';
+    const release = distributionConfig('full', 'arm64').packagerConfig.osxSign;
+    assert.equal(release.optionsForFile().hardenedRuntime, true);
+  } finally {
+    if (previousIdentity === undefined) delete process.env.APPLE_SIGNING_IDENTITY;
+    else process.env.APPLE_SIGNING_IDENTITY = previousIdentity;
+  }
+});
+
 test('release workflow builds macOS natively for Apple Silicon and Intel', () => {
   const workflow = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'release.yml'), 'utf8');
   assert.match(workflow, /arch: arm64[\s\S]*runner: macos-15/);

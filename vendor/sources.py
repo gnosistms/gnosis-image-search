@@ -380,6 +380,9 @@ def met(query, need, cue=None):
 
 # ---------------- Art Institute of Chicago ----------------
 
+AIC_API_HEADERS = {"AIC-User-Agent": "Gnosis Image Search (sirhans@gmail.com)"}
+
+
 def _aic_commons_images(artwork_ids):
     """Return exact Commons mirrors joined through Wikidata ARTIC IDs."""
     ids = [str(value) for value in artwork_ids if str(value)]
@@ -702,7 +705,7 @@ def aic(query, need, cue=None):
                   f"&limit={candidate_limit}&fields=id,title,artist_display,date_display,"
                   f"medium_display,image_id,is_public_domain,thumbnail,description,"
                   f"short_description,subject_titles,term_titles", "aic",
-                  required=True, timeout=12, attempts=1)
+                  headers=AIC_API_HEADERS, required=True, timeout=12, attempts=1)
     if _aic_search_is_fallback(d):
         return []
     artworks = [
