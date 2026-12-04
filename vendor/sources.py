@@ -54,7 +54,8 @@ def _europeana_access_error_message(payload):
     return message if any(marker in folded for marker in access_markers) else ""
 
 
-def _get_json(url, source, ttl_ok=True, headers=None, timeout=45, attempts=3, required=False):
+def _get_json(url, source, ttl_ok=True, headers=None, timeout=45, attempts=3, required=False,
+              open_request=None):
     check_work()
     key = hashlib.sha1(url.encode()).hexdigest()[:20]
     cpath = os.path.join(CACHE, f"{source}_{key}.json")
@@ -99,12 +100,13 @@ def _get_json(url, source, ttl_ok=True, headers=None, timeout=45, attempts=3, re
         pause(wait)
     last_failure = ""
     status = None
+    open_request = open_request or urllib.request.urlopen
     for attempt in range(attempts):
         check_work()
         count("provider_requests")
         try:
             req = urllib.request.Request(url, headers={**UA, **(headers or {})})
-            with urllib.request.urlopen(req, timeout=network_timeout(timeout)) as r:
+            with open_request(req, timeout=network_timeout(timeout)) as r:
                 if _browser_challenge(getattr(r, "headers", {})):
                     status = r.status
                     last_failure = f"Collection requires browser verification (HTTP {status})"

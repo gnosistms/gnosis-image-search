@@ -1,11 +1,12 @@
 import io
 import json
 import math
+import os
 import threading
 import time
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -991,6 +992,53 @@ class BatchTests(unittest.TestCase):
             hits = sources.ADAPTERS["yale"]("portrait", 10)
         self.assertEqual([hit["source_id"] for hit in hits], ["2"])
         self.assertIn("Some Yale catalogue records", hits[0]["coverage_note"])
+
+    def test_yale_desktop_search_and_record_use_the_browser_session(self):
+        record_url = "https://lux.collections.yale.edu/data/object/2"
+        record = {
+            "id": record_url, "_label": "Portrait",
+            "member_of": [{"_label": "Yale University Art Gallery"}],
+            "subject_to": [{"_label": "Public Domain"}],
+            "representation": [{"format": "image/jpeg",
+                                "access_point": [{"id": "https://images.test/work.jpg"}]}],
+        }
+
+        def response(data):
+            stream = io.BytesIO(json.dumps(data).encode())
+            stream.status, stream.headers = 200, {}
+            return stream
+
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.dict(os.environ, {"SEARCH_YALE_SESSION_PORT": "1234", "SEARCH_YALE_SESSION_KEY": "test-key"}), \
+             patch.object(sources, "CACHE", folder), patch.object(sources, "DELAY", 0), \
+             patch.object(additional_sources, "HTTPConnection") as connect, \
+             patch.object(additional_sources.select, "select", return_value=([True], [], [])):
+            connection = connect.return_value
+            connection.getresponse.side_effect = [response({"orderedItems": [{"id": record_url}]}), response(record)]
+            hits = server.search_batch("yale", "portrait", 0, 10,
+                                       adapters=sources.ADAPTERS, resolve_dimensions=False)["results"]
+
+        self.assertEqual([hit["source_id"] for hit in hits], ["2"])
+        self.assertEqual([call.args for call in connect.call_args_list], [("127.0.0.1", 1234)] * 2)
+        search, lookup = connection.request.call_args_list
+        for call in (search, lookup):
+            self.assertEqual(call.args[0], "GET")
+            self.assertEqual(call.kwargs["headers"], {"Authorization": "Bearer test-key"})
+        search_target = urllib.parse.parse_qs(urllib.parse.urlsplit(search.args[1]).query)["url"][0]
+        self.assertTrue(search_target.startswith(additional_sources.YALE_SEARCH_URL + "?q="))
+        lookup_target = urllib.parse.parse_qs(urllib.parse.urlsplit(lookup.args[1]).query)["url"][0]
+        self.assertEqual(lookup_target, record_url)
+
+    def test_yale_partial_results_do_not_hide_native_results_on_a_later_search(self):
+        mirrored = result("yale", source_id="commons:1", coverage_note="Wikimedia Commons (partial collection)")
+        native = result("yale", source_id="2")
+        yale = Mock(side_effect=[[mirrored], [native]])
+        with patch.dict(sources.ADAPTERS, {"yale": yale}), \
+             patch.object(server, "SEARCH_BATCH_CACHE", server.OrderedDict()):
+            ids = [server.search_batch("yale", "portrait", 0, resolve_dimensions=False)["results"][0]["source_id"]
+                   for _ in range(3)]
+        self.assertEqual(ids, ["commons:1", "2", "2"])
+        self.assertEqual(yale.call_count, 2)
 
     def test_unavailable_museum_remains_retryable_when_mirror_is_empty_or_down(self):
         for response, reason in (({"batchcomplete": ""}, "No matching public-domain image"),

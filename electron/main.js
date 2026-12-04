@@ -1,4 +1,4 @@
-const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, shell, systemPreferences } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, session, shell, systemPreferences } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
@@ -11,6 +11,7 @@ const { reconcileModelConfiguration } = require('./model-config');
 const { installModelPackage, installedModel } = require('./model-package');
 const { compatibleModelAsset, compatibleUpdateAsset } = require('./update-assets');
 const { cleanupStaleUpdateDownloads, updateDownloadDirectory } = require('./update-downloads');
+const { YALE_PARTITION, startYaleSession } = require('./yale-session');
 
 const APP_NAME = 'Gnosis Images';
 const APP_DATA_NAME = 'Gnosis Image Search';
@@ -76,6 +77,7 @@ function installApplicationMenu() {
 
 let backend = null;
 let mainWindow = null;
+let yaleSession = null;
 let updateProgressWindow = null;
 let updateDownload = null;
 let downloadedUpdate = null;
@@ -1014,6 +1016,12 @@ function stopBackend() {
 async function createApplication() {
   const requiredModel = await ensureRequiredModel();
   const port = await reservePort();
+  try {
+    yaleSession = await startYaleSession(session.fromPartition(YALE_PARTITION), options =>
+      new BrowserWindow({ ...options, parent: mainWindow || undefined }));
+  } catch (error) {
+    console.warn(`Could not start the Yale LUX browser session: ${error.message}`);
+  }
   const command = backendCommand(port);
   const dataDirectory = path.join(app.getPath('userData'), 'data');
   const { configPath, value: modelConfig } = reconcileModelConfiguration(app.getPath('userData'));
@@ -1024,7 +1032,7 @@ async function createApplication() {
   console.log(`Model configuration: ${configPath}`);
   backend = spawn(command.executable, command.args, {
     env: backendEnvironment({
-      baseEnvironment: process.env,
+      baseEnvironment: { ...process.env, ...yaleSession?.environment },
       isPackaged: app.isPackaged,
       resourcesPath: process.resourcesPath,
       dataDirectory,
@@ -1129,6 +1137,7 @@ else {
 app.on('before-quit', () => {
   quitting = true;
   cancelUpdateDownload();
+  yaleSession?.close();
   stopBackend();
 });
 

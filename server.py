@@ -812,7 +812,8 @@ def search_batch(
             "elapsed_ms": round((time.monotonic() - started) * 1000),
             "error": "",
         }
-        if cache_key is not None:
+        # A later search can regain full Yale LUX access after browser verification.
+        if cache_key is not None and not (source_name == "yale" and group["coverage_note"]):
             with SEARCH_BATCH_CACHE_LOCK:
                 SEARCH_BATCH_CACHE[cache_key] = (time.monotonic(), copy.deepcopy(group))
                 SEARCH_BATCH_CACHE.move_to_end(cache_key)

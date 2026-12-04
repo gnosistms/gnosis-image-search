@@ -91,6 +91,10 @@ scans, accession-register media, and inherited unillustrated document pages.
 For multi-view picture records, designated primary/front views are preferred
 over reverse scans while retaining the matched asset as provenance.
 
+Gnosis Images runs Yale LUX's automatic browser checks in the background. If
+Yale asks for a CAPTCHA, complete it in the window Gnosis Images opens. Later
+searches reuse that browser session while Yale accepts it.
+
 If Yale LUX is unavailable and Wikimedia Commons cannot supply results, the
 app looks up artwork identifiers in Wikidata and verifies reuse rights in
 Yale's public IIIF manifests. Coverage depends on the records in Wikidata.

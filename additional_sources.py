@@ -6,13 +6,16 @@ from search_runtime import (check_work, network_timeout, pause, count, note_fail
 
 import csv
 import concurrent.futures
+from contextlib import closing, contextmanager
 import hashlib
 import html
 from html.parser import HTMLParser
+from http.client import HTTPConnection
 import io
 import json
 import os
 import re
+import select
 import sqlite3
 import tempfile
 import threading
@@ -1955,6 +1958,38 @@ def parse_yale_record(record: dict) -> dict | None:
     }
 
 
+@contextmanager
+def _open_yale_session(request, timeout):
+    port = int(os.environ["SEARCH_YALE_SESSION_PORT"])
+    key = os.environ["SEARCH_YALE_SESSION_KEY"]
+    path = "/catalogue?" + urllib.parse.urlencode({"url": request.full_url})
+    deadline = time.monotonic() + timeout
+    with closing(HTTPConnection("127.0.0.1", port, timeout=timeout)) as connection:
+        connection.request("GET", path, headers={"Authorization": f"Bearer {key}"})
+        # Stay cancellable while the user is completing Yale's check.
+        while True:
+            check_work()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Yale LUX browser session timed out")
+            if select.select([connection.sock], [], [], min(remaining, 0.2))[0]:
+                break
+        with connection.getresponse() as response:
+            if response.status >= 400:
+                raise urllib.error.HTTPError(request.full_url, response.status, response.reason,
+                                             response.headers, None)
+            yield response
+
+
+def _get_yale_json(url):
+    import sources
+
+    if os.environ.get("SEARCH_YALE_SESSION_PORT") and os.environ.get("SEARCH_YALE_SESSION_KEY"):
+        return sources._get_json(url, "yale", required=True, timeout=105, attempts=1,
+                                 open_request=_open_yale_session)
+    return sources._get_json(url, "yale", required=True, timeout=12, attempts=1)
+
+
 def yale(query: str, need: int, cue=None) -> list[dict]:
     """Search only the two Yale art museums and retain reusable images."""
     import sources
@@ -1967,14 +2002,14 @@ def yale(query: str, need: int, cue=None) -> list[dict]:
     url = YALE_SEARCH_URL + "?" + urllib.parse.urlencode({
         "q": json.dumps(search, separators=(",", ":")),
     })
-    data = sources._get_json(url, "yale", required=True, timeout=12, attempts=1)
+    data = _get_yale_json(url)
     out = []
     for reference in data.get("orderedItems") or []:
         record_url = _clean_url((reference or {}).get("id") or "")
         if not record_url:
             continue
         try:
-            record = sources._get_json(record_url, "yale", required=True, timeout=12, attempts=1)
+            record = _get_yale_json(record_url)
         except sources.CollectionRequestError as exc:
             if exc.status == 404:
                 continue
